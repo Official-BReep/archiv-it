@@ -204,6 +204,91 @@ def get_archive_path(url):
 # Download
 # ---------------------------------------------------------
 
+def get_wayback_snapshots(url):
+    """Liefert alle erfolgreichen Wayback-Snapshots, neueste zuerst."""
+    response = session.get(
+        "https://web.archive.org/cdx/search/cdx",
+        params={
+            "url": url,
+            "output": "json",
+            "fl": "timestamp,original,statuscode",
+            "filter": "statuscode:200",
+            "sort": "reverse",
+        },
+        timeout=60,
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    if not isinstance(data, list) or len(data) < 2:
+        return []
+
+    # Die erste Zeile enthält die Spaltennamen. Die Zeitstempel werden
+    # zusätzlich lokal sortiert, damit die Reihenfolge eindeutig ist.
+    header = data[0]
+    try:
+        timestamp_index = header.index("timestamp")
+        original_index = header.index("original")
+        status_index = header.index("statuscode")
+    except (AttributeError, ValueError) as error:
+        raise RuntimeError("Unerwartetes Antwortformat der Wayback-CDX-API.") from error
+
+    snapshots = []
+    seen = set()
+
+    for row in data[1:]:
+        try:
+            timestamp = row[timestamp_index]
+            original = row[original_index]
+            status = row[status_index]
+        except (IndexError, TypeError):
+            continue
+
+        if status != "200" or not timestamp or not original:
+            continue
+
+        key = (timestamp, original)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        snapshots.append((timestamp, original))
+
+    snapshots.sort(key=lambda snapshot: snapshot[0], reverse=True)
+
+    return [
+        f"https://web.archive.org/web/{timestamp}id_/{original}"
+        for timestamp, original in snapshots
+    ]
+
+
+def download_from_wayback(url):
+    """Probiert Snapshots neu -> alt und stoppt beim ersten Download-Erfolg."""
+    snapshots = get_wayback_snapshots(url)
+
+    if not snapshots:
+        raise RuntimeError("Keine erfolgreichen Wayback-Snapshots (HTTP 200) gefunden.")
+
+    print(f"  [WAYBACK] {len(snapshots)} Snapshot(s) gefunden; teste neu -> alt.")
+    errors = []
+
+    for number, snapshot_url in enumerate(snapshots, start=1):
+        print(f"  [WAYBACK {number}/{len(snapshots)}] {snapshot_url}")
+        try:
+            content = download_file(snapshot_url)
+            print("  [WAYBACK-DOWNLOAD ERFOLGREICH] Ältere Snapshots werden übersprungen.")
+            return content, snapshot_url
+        except Exception as error:
+            message = f"{type(error).__name__}: {error}"
+            errors.append(message)
+            print(f"  [WAYBACK-FEHLER] {message}")
+
+    raise RuntimeError(
+        f"Alle {len(snapshots)} Wayback-Snapshots sind fehlgeschlagen. "
+        f"Letzter Fehler: {errors[-1] if errors else 'unbekannt'}"
+    )
+
+
 def download_file(url):
     response = session.get(
         url,
@@ -542,6 +627,8 @@ def main():
 
     stats = {
         "downloaded": [],
+        "recovered": [],
+        "wayback_downloads": [],
         "unchanged": [],
         "failed": [],
     }
@@ -555,15 +642,35 @@ def main():
         )
         print(f"  URL: {item['url']}")
 
+        recovered_from_wayback = False
+
         try:
-            content = download_file(item["url"])
+            # Erst immer die Original-URL versuchen.
+            try:
+                content = download_file(item["url"])
+            except Exception as original_error:
+                print(f"  [DOWNLOAD FEHLGESCHLAGEN] {original_error}")
+                print("  Wayback-Snapshot wird gesucht ...")
+
+                try:
+                    content, snapshot_url = download_from_wayback(item["url"])
+                except Exception as wayback_error:
+                    raise RuntimeError(
+                        f"Original-Download und Wayback-Wiederherstellung fehlgeschlagen. "
+                        f"Original: {original_error}; Wayback: {wayback_error}"
+                    ) from wayback_error
+
+                recovered_from_wayback = True
+                stats["wayback_downloads"].append(item["path"])
+                print(f"  [WAYBACK-QUELLE] {snapshot_url}")
+
             local_sha = calculate_git_blob_sha(content)
 
             # Beim Erstimport wird nichts aufgrund eines vermeintlich
             # vorhandenen Archivbestands übersprungen.
             if (
-                    not archive_is_empty
-                    and archive_existing_files.get(item["path"]) == local_sha
+                not archive_is_empty
+                and archive_existing_files.get(item["path"]) == local_sha
             ):
                 print("  [UNVERÄNDERT] Bereits aktuell.")
                 stats["unchanged"].append(item["path"])
@@ -571,6 +678,8 @@ def main():
 
             print(f"  Größe: {len(content):,} Bytes")
 
+            # Auch ein Wayback-Fallback wird als normaler GitHub-Blob
+            # unter dem ursprünglichen Archivpfad gespeichert.
             blob_sha = create_blob(token, content)
 
             changes.append({
@@ -580,8 +689,12 @@ def main():
                 "sha": blob_sha,
             })
 
-            stats["downloaded"].append(item["path"])
-            print("  [NEU/AKTUALISIERT]")
+            if recovered_from_wayback:
+                stats["recovered"].append(item["path"])
+                print("  [ARCHIVIERT AUS WAYBACK]")
+            else:
+                stats["downloaded"].append(item["path"])
+                print("  [NEU/AKTUALISIERT]")
 
             time.sleep(DOWNLOAD_DELAY)
 
@@ -593,28 +706,37 @@ def main():
     print("\n" + "-" * 40)
     print("ERGEBNIS")
     print("-" * 40)
-    print(f"Neu/aktualisiert: {len(stats['downloaded'])}")
-    print(f"Unverändert:      {len(stats['unchanged'])}")
+    print(f"Neu/aktualisiert:       {len(stats['downloaded'])}")
+    print(f"Wayback erfolgreich:    {len(stats['wayback_downloads'])}")
+    print(f"Davon nach GitHub:      {len(stats['recovered'])}")
+    print(f"Unverändert:            {len(stats['unchanged'])}")
     print(f"Fehlgeschlagen:   {len(stats['failed'])}")
 
     if args.debug:
-        urls = stats["downloaded"]+stats["failed"]+stats["unchanged"]
+        urls = (
+            stats["downloaded"]
+            + stats["wayback_downloads"]
+            + stats["failed"]
+            + stats["unchanged"]
+        )
 
         url_width = max((len(url) for url in urls), default=3)
 
         print(
             f"{'URL':<{url_width}}  "
-            f"{'Neu':<15}"
+            f"{'Neu':<12}"
+            f"{'Wayback':<12}"
             f"{'Unverändert':<15}"
             f"{'Fehlgeschlagen':<15}"
         )
 
-        print("-" * (url_width + 50))
+        print("-" * (url_width + 68))
 
-        for url in sorted(urls):
+        for url in sorted(set(urls)):
             print(
                 f"{url:<{url_width}}  "
-                f"{'✓' if url in stats['downloaded'] else '':<15}"
+                f"{'✓' if url in stats['downloaded'] else '':<12}"
+                f"{'✓' if url in stats['wayback_downloads'] else '':<12}"
                 f"{'✓' if url in stats['unchanged'] else '':<15}"
                 f"{'✓' if url in stats['failed'] else '':<15}"
             )
