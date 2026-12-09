@@ -417,6 +417,7 @@ def main():
 
     parser.add_argument(
         "--dry-run",
+        "-dr",
         action="store_true",
         help="Nur Feed und Dateien prüfen, nichts auf GitHub ändern.",
     )
@@ -431,6 +432,13 @@ def main():
         "--branch",
         default=None,
         help="GitHub-Branch überschreiben.",
+    )
+
+    parser.add_argument(
+        "--debug",
+        "-d",
+        action="store_true",
+        help="Debug-Modus aktivieren.",
     )
 
     args = parser.parse_args()
@@ -533,9 +541,9 @@ def main():
     changes = []
 
     stats = {
-        "downloaded": 0,
-        "unchanged": 0,
-        "failed": 0,
+        "downloaded": [],
+        "unchanged": [],
+        "failed": [],
     }
 
     print("\nDateien werden verarbeitet ...")
@@ -558,7 +566,7 @@ def main():
                     and archive_existing_files.get(item["path"]) == local_sha
             ):
                 print("  [UNVERÄNDERT] Bereits aktuell.")
-                stats["unchanged"] += 1
+                stats["unchanged"].append(item["path"])
                 continue
 
             print(f"  Größe: {len(content):,} Bytes")
@@ -572,23 +580,45 @@ def main():
                 "sha": blob_sha,
             })
 
-            stats["downloaded"] += 1
+            stats["downloaded"].append(item["path"])
             print("  [NEU/AKTUALISIERT]")
 
             time.sleep(DOWNLOAD_DELAY)
 
         except Exception as error:
-            stats["failed"] += 1
+            stats["failed"].append(item["path"])
             print(f"  [FEHLER] {error}")
 
     # Ergebnis
     print("\n" + "-" * 40)
     print("ERGEBNIS")
     print("-" * 40)
-    print(f"Neu/aktualisiert: {stats['downloaded']}")
-    print(f"Unverändert:      {stats['unchanged']}")
-    print(f"Fehlgeschlagen:   {stats['failed']}")
+    print(f"Neu/aktualisiert: {len(stats['downloaded'])}")
+    print(f"Unverändert:      {len(stats['unchanged'])}")
+    print(f"Fehlgeschlagen:   {len(stats['failed'])}")
 
+    if args.debug:
+        urls = stats["downloaded"]+stats["failed"]+stats["unchanged"]
+
+        url_width = max((len(url) for url in urls), default=3)
+
+        print(
+            f"{'URL':<{url_width}}  "
+            f"{'Neu':<15}"
+            f"{'Unverändert':<15}"
+            f"{'Fehlgeschlagen':<15}"
+        )
+
+        print("-" * (url_width + 50))
+
+        for url in sorted(urls):
+            print(
+                f"{url:<{url_width}}  "
+                f"{'✓' if url in stats['downloaded'] else '':<15}"
+                f"{'✓' if url in stats['unchanged'] else '':<15}"
+                f"{'✓' if url in stats['failed'] else '':<15}"
+            )
+        
     if not changes:
         print("\nKeine Änderungen für GitHub vorhanden.")
         return
